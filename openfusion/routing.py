@@ -21,6 +21,7 @@ class Plan:
     pattern: str
     reviewers: tuple[str, ...]
     reason: str
+    alternate: str = ""
 
 
 def select_plan(cfg: Config, writer: str, commands: int, had_failure: bool, task: str) -> Plan:
@@ -50,7 +51,8 @@ def select_plan(cfg: Config, writer: str, commands: int, had_failure: bool, task
     if substantial and len(eligible) >= 2:
         return Plan("critique", tuple(eligible[:2]), "long request or many commands")
     judge = eligible[0] if eligible else a.reviewer
-    return Plan("judge", (judge,), "quality gate after errors or nontrivial work")
+    alternate = eligible[1] if len(eligible) > 1 else ""
+    return Plan("judge", (judge,), "quality gate after errors or nontrivial work", alternate)
 
 
 def parse_object(text):

@@ -29,6 +29,8 @@ Start with the main model. Enable the optional model blocks in [the template](..
 
 In fusion mode, a short clean task can finish directly. After three commands or a failed command a read-only judge scores the draft from 1 to 5. Below 3, an available expert takes over. At eight commands or 2,400 task characters, two independent reviewers from different model families inspect the same evidence concurrently when available. The original writer receives the combined revision requests. Set the same `family` for related model variants. Without explicit family labels, the router uses model IDs. These are local heuristics inspired by [GitHub's public description](https://blog.github.com/ai-and-ml/copilot-fusion-1-among-coding-agents-at-one-third-the-cost/). See `extra.decisions` in the trace.
 
+If retries for a transient failure are exhausted in fusion mode, an alternate judge from another family can step in. In a parallel review, the remaining critic's verdict still applies. The trace records unavailable reviewers under `extra.decisions`. A review stops with an error if all reviewers are unavailable or if any response is malformed. Authentication failures also stop the run.
+
 ```sh
 openfusion check
 # The next two commands send real, billable requests.

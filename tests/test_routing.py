@@ -7,7 +7,7 @@ from dataclasses import replace
 import httpx
 
 from openfusion import demo
-from openfusion.client import Client
+from openfusion.client import Client, ProviderUnavailable
 from openfusion.config import FusionError
 from openfusion.engine import Session
 from openfusion.routing import grade, select_plan
@@ -124,3 +124,64 @@ class FusionRounds(unittest.IsolatedAsyncioTestCase):
         s.commands = 8
         with self.assertRaisesRegex(FusionError, "limit"):
             await s.approve("draft")
+
+    async def test_judge_outage_uses_another_family(self):
+        def respond(req):
+            alias = json.loads(req.content)["model"]
+            if alias == "critic":
+                raise httpx.ReadTimeout("simulated")
+            self.assertEqual(alias, "expert")
+            msg = json.dumps({"score": 4, "feedback": "ok"})
+            return httpx.Response(200, json={"choices": [{"message": {"content": msg}}]})
+
+        s = self.session(config(retries=0), respond)
+        s.commands = 4
+        s.task = "test"
+        self.assertTrue(await s.approve("draft"))
+        d = s.trace.body["extra"]["decisions"][0]
+        self.assertEqual(d["reviewers"], ["critic", "expert"])
+        self.assertIn("critic", d["unavailable"])
+        self.assertEqual(d["score"], 4)
+
+    async def test_unavailable_critic_does_not_hide_other_verdict(self):
+        for verdict in ("accept", "revise"):
+
+            def respond(req, result=verdict):
+                if json.loads(req.content)["model"] == "critic":
+                    return httpx.Response(503)
+                msg = json.dumps({"verdict": result, "feedback": "check"})
+                return httpx.Response(200, json={"choices": [{"message": {"content": msg}}]})
+
+            s = self.session(config(retries=0), respond)
+            s.commands = 8
+            s.task = "test"
+            self.assertEqual(await s.approve("draft"), verdict == "accept")
+            d = s.trace.body["extra"]["decisions"][0]
+            self.assertEqual(d["result"], verdict)
+            self.assertIn("critic", d["unavailable"])
+
+    async def test_all_reviewers_down_stop(self):
+        for count in (4, 8):
+            s = self.session(config(retries=0), lambda req: httpx.Response(429))
+            s.commands = count
+            s.task = "test"
+            with self.assertRaises(ProviderUnavailable):
+                await s.approve("draft")
+            d = s.trace.body["extra"]["decisions"][0]
+            self.assertEqual(d["result"], "unavailable")
+            self.assertEqual(set(d["unavailable"]), {"critic", "expert"})
+
+    async def test_permanent_error_or_invalid_response_does_not_bypass_review(self):
+        for code in (401, 200):
+
+            def respond(req, status=code):
+                valid = json.dumps({"verdict": "accept", "feedback": "good"})
+                if json.loads(req.content)["model"] == "critic":
+                    return httpx.Response(status, json={"choices": [{"message": {"content": "?"}}]})
+                return httpx.Response(200, json={"choices": [{"message": {"content": valid}}]})
+
+            s = self.session(config(retries=0), respond)
+            s.commands = 8
+            s.task = "test"
+            with self.assertRaises(FusionError):
+                await s.approve("draft")

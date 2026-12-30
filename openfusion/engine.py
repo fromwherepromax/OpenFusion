@@ -5,6 +5,7 @@ import json
 import time
 from dataclasses import dataclass
 
+from .client import ProviderUnavailable
 from .config import FusionError
 from .routing import JUDGE, LENSES, grade, parse_object, select_plan
 from .trace import Trace
@@ -235,13 +236,25 @@ class Session:
             *(review_one(alias, i) for i, alias in enumerate(plan.reviewers)),
             return_exceptions=True,
         )
+        if plan.alternate and isinstance(outcomes[0], ProviderUnavailable):
+            decision["reviewers"].append(plan.alternate)
+            try:
+                outcomes.append(await review_one(plan.alternate, 0))
+            except ProviderUnavailable as exc:
+                outcomes.append(exc)
         revisions = []
-        for alias, outcome in zip(plan.reviewers, outcomes, strict=True):
+        for alias, outcome in zip(decision["reviewers"], outcomes, strict=True):
+            if self.a.mode == "fusion" and isinstance(outcome, ProviderUnavailable):
+                decision.setdefault("unavailable", {})[alias] = str(outcome)
+                continue
             if isinstance(outcome, BaseException):
                 raise outcome
             verdict, note = outcome
             if verdict == "revise":
                 revisions.append(f"{alias}: {note}")
+        if len(decision.get("unavailable", {})) == len(outcomes):
+            decision["result"] = "unavailable"
+            raise outcomes[0]
         if not revisions:
             decision["result"] = "accept"
             return True

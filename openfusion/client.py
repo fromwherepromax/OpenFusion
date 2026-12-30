@@ -10,6 +10,10 @@ import httpx
 from .config import FusionError
 
 
+class ProviderUnavailable(FusionError):
+    """A transient failure persisted after all transport attempts."""
+
+
 @dataclass
 class Reply:
     message: dict
@@ -127,5 +131,5 @@ class Client:
                 if retry.isdigit():
                     delay = min(int(retry), 60)
             if attempt == settings.retries:
-                raise FusionError(f"{alias}: {error} after {attempt + 1} attempts")
+                raise ProviderUnavailable(f"{alias}: {error} after {attempt + 1} attempts")
             await asyncio.sleep(delay)
