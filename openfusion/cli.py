@@ -12,6 +12,7 @@ from . import __version__, demo
 from .client import Client
 from .config import FusionError, config_path, load
 from .engine import CRITIC, TOOLS, feedback
+from .routing import JUDGE, grade, select_plan
 
 
 def init():
@@ -41,22 +42,30 @@ async def check(live):
         client = Client(cfg, http)
         jobs = [(a.executor, "tools")]
         if a.mode != "single":
-            jobs.append((a.reviewer, "review"))
+            if a.mode == "fusion":
+                medium = select_plan(cfg, a.executor, 0, True, "")
+                jobs.append((medium.reviewers[0], "judge"))
+                complex_plan = select_plan(cfg, a.executor, a.critique_after, True, "")
+                if complex_plan.pattern == "critique":
+                    jobs.extend((alias, "review") for alias in complex_plan.reviewers)
+            else:
+                jobs.append((a.reviewer, "review"))
             if a.expert and a.expert != a.executor:
                 jobs.append((a.expert, "tools"))
         for alias, role in jobs:
-            if role == "review":
+            if role in ("review", "judge"):
                 reply = await client.complete(
                     alias,
                     [
-                        {"role": "system", "content": CRITIC},
+                        {"role": "system", "content": JUDGE if role == "judge" else CRITIC},
                         {
                             "role": "user",
                             "content": "Task: print OK. Evidence: stdout OK, exit 0. Summary: done.",
                         },
                     ],
                 )
-                feedback(reply.message["content"])
+                parser = grade if role == "judge" else feedback
+                parser(reply.message["content"])
             else:
                 reply = await client.complete(
                     alias,

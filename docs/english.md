@@ -25,7 +25,9 @@ Edit the generated `config.toml` and `.env`. Supply your provider's base URL inc
 
 Use an HTTPS OpenAI-compatible Chat Completions endpoint with Bearer authentication and non-streaming responses. Loopback HTTP is accepted for local inference. The executor and expert need function calling. The reviewer must produce a JSON verdict. Model-specific request parameters go in `extra`. To restrict runs to open weights, pin each model and disable upstream cross-model fallback. OpenFusion cannot certify a remote provider's weights.
 
-Start with the main model. Enable the optional model blocks in [the template](../openfusion/templates/config.toml) and set the corresponding role aliases for separate endpoints. The available modes are single, auto, review and cascade. All require a successful verify command after the last terminal action. The external grader determines task success.
+Start with the main model. Enable the optional model blocks in [the template](../openfusion/templates/config.toml) and set the corresponding role aliases for separate endpoints. Modes include fusion, single, auto, review and cascade. All require a successful verify command after the last terminal action. The external grader determines task success.
+
+In fusion mode, a short clean task can finish directly. After three commands or a failed command a read-only judge scores the draft from 1 to 5. Below 3, an available expert takes over. At eight commands or 2,400 task characters, two independent reviewers from different model families inspect the same evidence concurrently when available. The original writer receives the combined revision requests. Set the same `family` for related model variants. Without explicit family labels, the router uses model IDs. These are local heuristics inspired by [GitHub's public description](https://blog.github.com/ai-and-ml/copilot-fusion-1-among-coding-agents-at-one-third-the-cost/). See `extra.decisions` in the trace.
 
 ```sh
 openfusion check

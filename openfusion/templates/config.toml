@@ -4,6 +4,7 @@
 base_url = "https://api.example.com/v1"
 model = "your-model-id"
 key_env = "OPENFUSION_MAIN_KEY"
+# family = "deepseek"   # 同系列模型使用相同标识，防止互相充当独立审查者
 # extra = { reasoning_effort = "high" }
 # prices = [0.15, 0.003, 0.60]  # 美元/百万 token，依次为未缓存输入、缓存输入、输出
 
@@ -12,15 +13,18 @@ key_env = "OPENFUSION_MAIN_KEY"
 # base_url = "https://second.example.com/v1"
 # model = "your-review-model"
 # key_env = "OPENFUSION_REVIEW_KEY"
+# family = "glm"
 
 # 连续失败后接管。不同模型可复用同一个 key_env。
 # [models.expert]
 # base_url = "https://third.example.com/v1"
 # model = "your-expert-model"
 # key_env = "OPENFUSION_EXPERT_KEY"
+# family = "kimi"
 
 [agent]
-mode = "auto"              # single / auto / review / cascade
+mode = "fusion"            # fusion / single / auto / review / cascade
+critique_after = 8         # 长任务优先并行审查，候选模型不足时回退到单裁判
 executor = "main"
 reviewer = "main"          # 改成 "critic" 启用跨模型审查，默认用主模型独立审查
 expert = ""                # 改成 "expert" 启用失败升级

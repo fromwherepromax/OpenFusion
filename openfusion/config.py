@@ -21,6 +21,7 @@ class Model:
     key: str = field(repr=False)
     extra: dict = field(default_factory=dict)
     prices: tuple | None = None
+    family: str = ""
 
     @property
     def endpoint(self):
@@ -35,6 +36,7 @@ class Settings:
     expert: str = ""
     mode: str = "auto"
     review_after: int = 3
+    critique_after: int = 8
     escalate_after: int = 3
     max_reviews: int = 2
     max_calls: int = 80
@@ -80,6 +82,7 @@ def make_model(label, data, env):
         "key_env",
         "extra",
         "prices",
+        "family",
     }:
         raise FusionError(f"Unknown option in models.{label}. Put API keys in .env only.")
     if not all(
@@ -131,7 +134,10 @@ def make_model(label, data, env):
         or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in prices)
     ):
         raise FusionError(f"{label}: prices must be three nonnegative numbers")
-    return Model(url, name, var, key, extra, tuple(prices) if prices else None)
+    family = data.get("family", "")
+    if not isinstance(family, str):
+        raise FusionError(f"{label}: family must be a string")
+    return Model(url, name, var, key, extra, tuple(prices) if prices else None, family.strip())
 
 
 def load(path=None):
@@ -159,14 +165,16 @@ def load(path=None):
         if f.type is str and type(v) is not str:
             raise FusionError(f"Expected string for agent.{f.name}")
     if (
-        a.mode not in {"single", "auto", "review", "cascade"}
+        a.mode not in {"single", "auto", "review", "cascade", "fusion"}
         or a.history_chars < 4096
         or a.max_output_chars < 256
     ):
         raise FusionError("Check mode, history_chars (>=4096) and max_output_chars (>=256)")
     if a.mode == "cascade" and not a.expert:
         raise FusionError("cascade requires an expert")
-    if a.mode in {"auto", "review", "cascade"} and (not a.reviewer or a.max_reviews == 0):
+    if a.mode == "fusion" and a.critique_after < a.review_after:
+        raise FusionError("critique_after must be at least review_after")
+    if a.mode != "single" and (not a.reviewer or a.max_reviews == 0):
         raise FusionError("Enable a reviewer and max_reviews or choose single mode")
     if not a.executor or any(
         role not in models for role in (a.executor, a.reviewer, a.expert) if role

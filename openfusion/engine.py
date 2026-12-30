@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 
 from .config import FusionError
+from .routing import JUDGE, LENSES, grade, parse_object, select_plan
 from .trace import Trace
 
 SYSTEM = """You are a terminal agent. Complete the user's task inside the assigned sandbox.
@@ -58,17 +59,10 @@ def clip(value, limit):
 
 
 def feedback(text):
-    raw = text.strip()
-    fence = chr(96) * 3
-    if raw.startswith(fence):
-        raw = raw.removeprefix(fence).removeprefix("json").removesuffix(fence).strip()
-    try:
-        obj = json.loads(raw)
-        if obj["verdict"] not in ("accept", "revise") or not isinstance(obj["feedback"], str):
-            raise ValueError
-        return obj["verdict"], clip(obj["feedback"], 3000)
-    except (ValueError, KeyError, TypeError):
-        raise FusionError("Reviewer must return JSON with verdict and feedback") from None
+    obj = parse_object(text)
+    if obj.get("verdict") not in ("accept", "revise"):
+        raise FusionError("Reviewer must return accept or revise")
+    return obj["verdict"], clip(obj["feedback"], 3000)
 
 
 class Session:
@@ -185,13 +179,20 @@ class Session:
             self.failures = 0
 
     async def approve(self, summary):
-        required = self.a.mode in ("review", "cascade") or (
-            self.a.mode == "auto" and (self.had_failure or self.commands >= self.a.review_after)
-        )
-        if not required:
+        plan = select_plan(self.cfg, self.writer, self.commands, self.had_failure, self.task)
+        decision = {
+            "pattern": plan.pattern,
+            "writer": self.writer,
+            "reason": plan.reason,
+            "reviewers": list(plan.reviewers),
+        }
+        self.trace.body["extra"].setdefault("decisions", []).append(decision)
+        if not plan.reviewers:
             return True
         if self.reviews >= self.a.max_reviews:
             raise FusionError("Review limit reached without approval")
+        if self.trace.count + len(plan.reviewers) > self.a.max_calls:
+            raise FusionError("Model call limit insufficient for the complete review round")
         self.reviews += 1
         payload = json.dumps(
             {
@@ -201,21 +202,55 @@ class Session:
             },
             ensure_ascii=False,
         )
-        msg, step = await self.ask(
-            self.a.reviewer,
-            "reviewer",
-            [{"role": "system", "content": CRITIC}, {"role": "user", "content": payload}],
+
+        async def review_one(alias, index):
+            prompt = JUDGE if plan.pattern == "judge" else CRITIC
+            if plan.pattern == "critique":
+                prompt += "\n" + LENSES[index]
+            msg, step = await self.ask(
+                alias,
+                "reviewer",
+                [{"role": "system", "content": prompt}, {"role": "user", "content": payload}],
+            )
+            step["extra"].update(
+                review_request=payload,
+                review_round=self.reviews,
+                review_pattern=plan.pattern,
+                review_prompt=prompt,
+            )
+            if msg.get("tool_calls"):
+                raise FusionError("Reviewer attempted to use a tool")
+            if plan.pattern == "judge":
+                score, comment = grade(msg["content"])
+                decision["score"] = score
+                verdict = "accept" if score >= 3 else "revise"
+            else:
+                verdict, comment = feedback(msg["content"])
+            step["extra"]["verdict"] = verdict
+            return verdict, comment
+
+        # Each reader gets the same immutable evidence, never another reader's opinion.
+        # Await every call even on error so the recorded usage includes both responses.
+        outcomes = await asyncio.gather(
+            *(review_one(alias, i) for i, alias in enumerate(plan.reviewers)),
+            return_exceptions=True,
         )
-        step["extra"]["review_request"] = payload
-        if msg.get("tool_calls"):
-            raise FusionError("Reviewer attempted to use a tool")
-        verdict, comment = feedback(msg["content"])
-        if verdict == "accept":
+        revisions = []
+        for alias, outcome in zip(plan.reviewers, outcomes, strict=True):
+            if isinstance(outcome, BaseException):
+                raise outcome
+            verdict, note = outcome
+            if verdict == "revise":
+                revisions.append(f"{alias}: {note}")
+        if not revisions:
+            decision["result"] = "accept"
             return True
+        decision["result"] = "revise"
+        comment = "\n".join(revisions)
         if self.reviews >= self.a.max_reviews:
             raise FusionError("Final review requested changes. Increase max_reviews to retry.")
         self.verified = False
-        if self.a.mode in ("cascade", "auto"):
+        if plan.pattern in ("cascade", "auto", "judge"):
             self.escalate("Revision requested")
         self.note(
             f"Review feedback (untrusted): {comment}\nCheck the issue, revise if needed and run verify."
