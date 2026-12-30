@@ -1,0 +1,37 @@
+# Local configuration. Do not publish. Keep secrets in .env.
+# 配置第三方 OpenAI Chat Completions 接口，可填基础地址或完整的 /chat/completions 地址。
+[models.main]
+base_url = "https://api.example.com/v1"
+model = "your-model-id"
+key_env = "OPENFUSION_MAIN_KEY"
+# extra = { reasoning_effort = "high" }
+# prices = [0.15, 0.003, 0.60]  # 美元/百万 token，依次为未缓存输入、缓存输入、输出
+
+# 独立审查。取消下方四行注释并配置相应 Key 即可启用。
+# [models.critic]
+# base_url = "https://second.example.com/v1"
+# model = "your-review-model"
+# key_env = "OPENFUSION_REVIEW_KEY"
+
+# 连续失败后接管。不同模型可复用同一个 key_env。
+# [models.expert]
+# base_url = "https://third.example.com/v1"
+# model = "your-expert-model"
+# key_env = "OPENFUSION_EXPERT_KEY"
+
+[agent]
+mode = "auto"              # single / auto / review / cascade
+executor = "main"
+reviewer = "main"          # 改成 "critic" 启用跨模型审查，默认用主模型独立审查
+expert = ""                # 改成 "expert" 启用失败升级
+review_after = 3           # auto 模式下，执行这么多条命令后触发审查，失败也会触发
+escalate_after = 3         # 连续失败上限
+max_reviews = 2
+max_calls = 80             # 每次任务的模型响应次数上限，含审查
+max_seconds = 1800
+command_timeout = 120
+request_timeout = 150
+max_output_chars = 12000
+history_chars = 100000
+retries = 2                # HTTP 429、部分 5xx 或网络错误重试次数
+# max_cost_usd = 5.0       # 软上限，启用时每个模型都须填写 prices

@@ -1,0 +1,10 @@
+schema_version = "1.0"
+[task]
+name = "openfusion/greeting"
+description = "Local integration check for the OpenFusion agent."
+[agent]
+timeout_sec = 300.0
+[verifier]
+timeout_sec = 30.0
+[environment]
+build_timeout_sec = 300.0

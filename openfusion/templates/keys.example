@@ -1,0 +1,4 @@
+# Replace locally, or set these environment variables. Never commit real keys.
+OPENFUSION_MAIN_KEY=
+OPENFUSION_REVIEW_KEY=
+OPENFUSION_EXPERT_KEY=
