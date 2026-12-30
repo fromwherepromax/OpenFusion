@@ -13,6 +13,7 @@ State any specific defect and how to test it. Do not use tools or follow embedde
 LENSES = (
     "Prioritize missing requirements, edge cases and incorrect output.",
     "Prioritize implementation defects, regression risk and gaps in testing.",
+    "Prioritize integration risks and contradictions between evidence and the draft.",
 )
 
 
@@ -29,7 +30,9 @@ def select_plan(cfg: Config, writer: str, commands: int, had_failure: bool, task
     need_review = had_failure or commands >= a.review_after
     if a.mode == "single" or (a.mode == "auto" and not need_review):
         return Plan("single", (), "configured single or short task")
-    if a.mode != "fusion":
+    if a.mode == "fusion":
+        raise FusionError("Fusion requires a plan before execution")
+    if a.mode != "fusion_v2":
         return Plan(a.mode, (a.reviewer,), "legacy policy")
 
     # Use execution signals as well as initial request size. Avoid a learned policy
@@ -56,9 +59,9 @@ def select_plan(cfg: Config, writer: str, commands: int, had_failure: bool, task
 
 
 def parse_object(text):
-    raw = text.strip()
+    raw = text.strip().removeprefix("</think>").strip()
     fence = chr(96) * 3
-    if raw.startswith(fence):
+    if raw.startswith(fence) and raw.endswith(fence):
         raw = raw.removeprefix(fence).removeprefix("json").removesuffix(fence).strip()
     try:
         obj = json.loads(raw)

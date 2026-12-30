@@ -5,6 +5,9 @@ base_url = "https://api.example.com/v1"
 model = "your-model-id"
 key_env = "OPENFUSION_MAIN_KEY"
 # family = "deepseek"   # 同系列模型使用相同标识，防止互相充当独立审查者
+# effort_map = { low = "low", medium = "medium", high = "high" } # 仅在接口支持时启用
+# capabilities = [3, 4, 3, 4] # 推理、编程、调试、工具，各 1 到 5
+# cost_weight = 1            # 选模相对权重，无需填实际价格
 # extra = { reasoning_effort = "high" }
 # prices = [0.15, 0.003, 0.60]  # 美元/百万 token，依次为未缓存输入、缓存输入、输出
 
@@ -15,7 +18,7 @@ key_env = "OPENFUSION_MAIN_KEY"
 # key_env = "OPENFUSION_REVIEW_KEY"
 # family = "glm"
 
-# 连续失败后接管。不同模型可复用同一个 key_env。
+# 高能力执行模型，可承担主执行、级联修复或审查。可复用同一个 key_env。
 # [models.expert]
 # base_url = "https://third.example.com/v1"
 # model = "your-expert-model"
@@ -23,14 +26,17 @@ key_env = "OPENFUSION_MAIN_KEY"
 # family = "kimi"
 
 [agent]
-mode = "fusion"            # fusion / single / auto / review / cascade
-critique_after = 8         # 长任务优先并行审查，候选模型不足时回退到单裁判
+mode = "fusion"            # fusion / single / auto / review / cascade / fusion_v2
+effort = "high"            # standard / high / max
+probe_models = true        # 每轮按地址和密钥查询一次 GET /models
+# extra_critics = ["another"] # 必须在 models 中配置
+critique_after = 8         # 仅 fusion_v2 使用
 executor = "main"
-reviewer = "main"          # 改成 "critic" 启用跨模型审查，默认用主模型独立审查
-expert = ""                # 改成 "expert" 启用失败升级
+reviewer = "main"          # 多模型时改成 "critic"
+expert = ""                # 多模型时改成 "expert"
 review_after = 3           # auto 模式下，执行这么多条命令后触发审查，失败也会触发
-escalate_after = 3         # 连续失败上限
-max_reviews = 2
+escalate_after = 3         # fusion 下只提醒原执行模型
+max_reviews = 2            # fusion 每轮最多一轮审查，设为 0 时只用 Single
 max_calls = 80             # 每次任务的模型响应次数上限，含审查
 max_seconds = 1800
 command_timeout = 120

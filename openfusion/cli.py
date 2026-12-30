@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from importlib.resources import files
 
 import httpx
@@ -12,6 +13,7 @@ from . import __version__, demo
 from .client import Client
 from .config import FusionError, config_path, load
 from .engine import CRITIC, TOOLS, feedback
+from .planner import TIERS, pool, route
 from .routing import JUDGE, grade, select_plan
 
 
@@ -31,7 +33,7 @@ async def check(live):
     cfg = load()
     a = cfg.agent
     print(
-        f"Config OK | mode={a.mode} | executor={a.executor} | reviewer={a.reviewer or '-'} | expert={a.expert or '-'}"
+        f"Config OK | mode={a.mode} | effort={a.effort} | executor={a.executor} | reviewer={a.reviewer or '-'} | expert={a.expert or '-'}"
     )
     for alias, m in cfg.models.items():
         print(f"  {alias}: {m.model}  key=set")
@@ -43,6 +45,16 @@ async def check(live):
         jobs = [(a.executor, "tools")]
         if a.mode != "single":
             if a.mode == "fusion":
+                blocked = await client.health(pool(cfg))
+                if blocked:
+                    raise FusionError(f"Availability check failed for {', '.join(blocked)}")
+                if a.expert and a.expert != a.executor:
+                    jobs.append((a.expert, "tools"))
+                if a.effort != "standard":
+                    if a.reviewer:
+                        jobs.append((a.reviewer, "judge"))
+                    jobs.extend((k, "review") for k in pool(cfg))
+            elif a.mode == "fusion_v2":
                 medium = select_plan(cfg, a.executor, 0, True, "")
                 jobs.append((medium.reviewers[0], "judge"))
                 complex_plan = select_plan(cfg, a.executor, a.critique_after, True, "")
@@ -52,7 +64,7 @@ async def check(live):
                 jobs.append((a.reviewer, "review"))
             if a.expert and a.expert != a.executor:
                 jobs.append((a.expert, "tools"))
-        for alias, role in jobs:
+        for alias, role in dict.fromkeys(jobs):
             if role in ("review", "judge"):
                 reply = await client.complete(
                     alias,
@@ -97,6 +109,10 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version=__version__)
     sub = parser.add_subparsers(required=True, dest="cmd")
     sub.add_parser("init", help="create config.toml and .env without overwriting files")
+    preview = sub.add_parser("plan", help="preview a Fusion turn offline")
+    preview.add_argument("task")
+    preview.add_argument("--effort", choices=TIERS)
+    preview.add_argument("--previous", action="append", default=[], help="earlier user prompt")
     probe = sub.add_parser(
         "check", help="validate local configuration and optionally probe model endpoints"
     )
@@ -111,6 +127,15 @@ def main(argv=None):
     try:
         if args.cmd == "init":
             init()
+        elif args.cmd == "plan":
+            cfg = load()
+            if args.effort:
+                cfg = replace(cfg, agent=replace(cfg.agent, effort=args.effort))
+            previous = None
+            for index, prompt in enumerate(args.previous):
+                previous = route(cfg, prompt, previous=previous, recent=args.previous[:index])
+            plan = route(cfg, args.task, previous=previous, recent=args.previous)
+            print(json.dumps(plan.record(), ensure_ascii=False, indent=2))
         elif args.cmd == "check":
             asyncio.run(check(args.live))
         elif args.cmd == "smoke":

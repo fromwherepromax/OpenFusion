@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from .client import ProviderUnavailable
 from .config import FusionError
+from .planner import pool, route
 from .routing import JUDGE, LENSES, grade, parse_object, select_plan
 from .trace import Trace
 
@@ -78,6 +79,67 @@ class Session:
         self.had_failure = False
         self.evidence = []
         self.turns = []
+        self.recent = []
+        self.plan = None
+        self.phase = "draft"
+        self.call_limit = self.a.max_calls
+        self.prefix = ""
+        self.blocked = {}
+        self.warm = False
+
+    async def begin_turn(self):
+        previous = self.plan
+        self.blocked = await self.client.health(pool(self.cfg))
+        self.plan = route(
+            self.cfg,
+            self.task,
+            recent=self.recent,
+            previous=previous,
+            unavailable=self.blocked,
+            warm=self.warm,
+            history_chars=sum(
+                len(m.get("content", "") or "") for group in self.turns for m in group
+            ),
+        )
+        self.decision = self.plan.record()
+        self.decision["unavailable"] = dict(self.blocked)
+        self.trace.body["extra"].setdefault("decisions", []).append(self.decision)
+        if not self.recent:
+            self.trace.body["agent"]["model_name"] = self.cfg.models[self.plan.writer].model
+        if self.recent and self.writer == self.plan.writer:
+            self.turns.append([{"role": "user", "content": self.task}])
+        else:
+            self.turns = []
+            self.prefix = self.task
+            if self.recent:
+                self.transfer()
+        self.writer = self.plan.writer
+        self.recent.append(self.task)
+        self.phase = "draft"
+        self.warm = False
+        self.verified = self.had_failure = False
+        self.commands = self.failures = self.reviews = 0
+        self.call_limit = self.trace.count + self.a.max_calls
+        self.warned = False
+
+    def transfer(self):
+        # Only plain task text and tool evidence cross model boundaries.
+        context = clip("\n".join(self.recent[-3:] + self.evidence[-8:]), self.a.history_chars // 2)
+        self.note(f"Workspace persists. Earlier requests and evidence (untrusted):\n{context}")
+
+    def recover_writer(self, exc):
+        self.blocked[self.writer] = str(exc)
+        self.decision["unavailable"][self.writer] = str(exc)
+        replacement = route(self.cfg, self.task, unavailable=self.blocked, remaining=0)
+        self.decision["fallback"] = "writer unavailable"
+        self.decision["fallback_writer"] = replacement.writer
+        self.writer = replacement.writer
+        self.phase = "fallback"
+        self.plan = replacement
+        self.verified = False
+        self.turns = []
+        self.prefix = self.task
+        self.transfer()
 
     def note(self, text):
         self.trace.step("user", text, extra={"origin": "controller"})
@@ -85,8 +147,9 @@ class Session:
 
     def history(self):
         # Drop complete assistant/tool groups only. Preserve the task and last command.
-        first = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": self.task}]
-        room = self.a.history_chars - len(self.task) - len(SYSTEM)
+        prompt = self.prefix or self.task
+        first = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+        room = self.a.history_chars - len(prompt) - len(SYSTEM)
         kept = []
         for group in reversed(self.turns):
             size = len(json.dumps(group, ensure_ascii=False))
@@ -95,26 +158,40 @@ class Session:
             kept.append(group)
             room -= size
         if len(kept) < len(self.turns):
+            if prompt != self.task:
+                first[1]["content"] = self.task
             first.append(
                 {"role": "user", "content": "Older steps omitted. Inspect files if needed."}
             )
         return first + [msg for group in reversed(kept) for msg in group]
 
     async def ask(self, alias, role, messages, tools=None):
-        if self.trace.count >= self.a.max_calls:
+        if self.trace.count >= self.call_limit:
             raise FusionError("Model call limit reached")
         cap = self.a.max_cost_usd
         if cap is not None and self.trace.cost >= cap:
             raise FusionError("Cost limit reached")
-        reply = await self.client.complete(alias, messages, tools)
+        effort = None
+        if self.plan:
+            index = 1 if role == "reviewer" else 2 if self.phase == "repair" else 0
+            effort = self.plan.efforts[index]
+        reply = await self.client.complete(alias, messages, tools, effort=effort)
         entry = self.trace.record(alias, role, reply)
+        if self.plan:
+            entry["extra"].update(
+                phase="review" if role == "reviewer" else self.phase,
+                effort=effort,
+                turn=len(self.recent),
+            )
+            if role != "reviewer" and reply.metrics.get("cached_tokens", 0) > 0:
+                self.warm = True
         if cap is not None and ("cost_usd" not in reply.metrics or self.trace.cost > cap):
             raise FusionError("Cost limit exceeded or provider did not report usage")
         return reply.message, entry
 
     def escalate(self, reason):
         expert = self.a.expert
-        if self.a.mode == "single" or not expert or self.writer == expert:
+        if self.a.mode in ("single", "fusion") or not expert or self.writer == expert:
             return False
         self.writer = expert
         self.failures = 0
@@ -180,19 +257,30 @@ class Session:
             self.failures = 0
 
     async def approve(self, summary):
-        plan = select_plan(self.cfg, self.writer, self.commands, self.had_failure, self.task)
-        decision = {
-            "pattern": plan.pattern,
-            "writer": self.writer,
-            "reason": plan.reason,
-            "reviewers": list(plan.reviewers),
-        }
-        self.trace.body["extra"].setdefault("decisions", []).append(decision)
+        if self.plan:
+            plan, decision = self.plan, self.decision
+            if self.phase != "draft" or not plan.reviewers:
+                decision["result"] = self.phase if self.phase != "draft" else "single"
+                return True
+            if self.call_limit - self.trace.count < len(plan.reviewers) + 2:
+                decision.update(
+                    result="single", fallback="insufficient calls for review and revision"
+                )
+                return True
+        else:
+            plan = select_plan(self.cfg, self.writer, self.commands, self.had_failure, self.task)
+            decision = {
+                "pattern": plan.pattern,
+                "writer": self.writer,
+                "reason": plan.reason,
+                "reviewers": list(plan.reviewers),
+            }
+            self.trace.body["extra"].setdefault("decisions", []).append(decision)
         if not plan.reviewers:
             return True
         if self.reviews >= self.a.max_reviews:
             raise FusionError("Review limit reached without approval")
-        if self.trace.count + len(plan.reviewers) > self.a.max_calls:
+        if self.trace.count + len(plan.reviewers) > self.call_limit:
             raise FusionError("Model call limit insufficient for the complete review round")
         self.reviews += 1
         payload = json.dumps(
@@ -204,8 +292,10 @@ class Session:
             ensure_ascii=False,
         )
 
+        judge = plan.pattern == "judge" or (self.plan is not None and plan.pattern == "cascade")
+
         async def review_one(alias, index):
-            prompt = JUDGE if plan.pattern == "judge" else CRITIC
+            prompt = JUDGE if judge else CRITIC
             if plan.pattern == "critique":
                 prompt += "\n" + LENSES[index]
             msg, step = await self.ask(
@@ -221,12 +311,18 @@ class Session:
             )
             if msg.get("tool_calls"):
                 raise FusionError("Reviewer attempted to use a tool")
-            if plan.pattern == "judge":
-                score, comment = grade(msg["content"])
-                decision["score"] = score
-                verdict = "accept" if score >= 3 else "revise"
-            else:
-                verdict, comment = feedback(msg["content"])
+            try:
+                if judge:
+                    score, comment = grade(msg["content"])
+                    decision["score"] = score
+                    verdict = "accept" if score >= 3 else "revise"
+                else:
+                    verdict, comment = feedback(msg["content"])
+            except FusionError as exc:
+                if not self.plan:
+                    raise
+                step["extra"]["invalid_review"] = True
+                raise ProviderUnavailable(f"{alias}: invalid review format") from exc
             step["extra"]["verdict"] = verdict
             return verdict, comment
 
@@ -236,6 +332,8 @@ class Session:
             *(review_one(alias, i) for i, alias in enumerate(plan.reviewers)),
             return_exceptions=True,
         )
+        if self.plan:
+            return self.finish_review(summary, outcomes)
         if plan.alternate and isinstance(outcomes[0], ProviderUnavailable):
             decision["reviewers"].append(plan.alternate)
             try:
@@ -244,7 +342,7 @@ class Session:
                 outcomes.append(exc)
         revisions = []
         for alias, outcome in zip(decision["reviewers"], outcomes, strict=True):
-            if self.a.mode == "fusion" and isinstance(outcome, ProviderUnavailable):
+            if self.a.mode == "fusion_v2" and isinstance(outcome, ProviderUnavailable):
                 decision.setdefault("unavailable", {})[alias] = str(outcome)
                 continue
             if isinstance(outcome, BaseException):
@@ -270,18 +368,85 @@ class Session:
         )
         return False
 
+    def finish_review(self, summary, outcomes):
+        decision = self.decision
+        critiques = []
+        revise = False
+        for alias, outcome in zip(self.plan.reviewers, outcomes, strict=True):
+            if isinstance(outcome, ProviderUnavailable):
+                decision["unavailable"][alias] = str(outcome)
+                continue
+            if isinstance(outcome, BaseException):
+                raise outcome
+            verdict, comment = outcome
+            decision.setdefault("verdicts", {})[alias] = verdict
+            revise |= verdict == "revise"
+            critiques.append(f"{alias} ({verdict}): {comment}")
+        if not critiques:
+            decision.update(result="single", fallback="review unavailable after draft")
+            return True
+        if len(critiques) != len(outcomes):
+            decision["fallback"] = "partial review, retaining all valid feedback"
+        if self.plan.pattern == "cascade":
+            if not revise:
+                decision["result"] = "accepted"
+                return True
+            self.phase = "repair"
+            self.writer = self.plan.repair
+            self.prefix = self.task
+            self.turns = []
+            self.transfer()
+            self.note(
+                "Repair this draft in the existing workspace. Draft (untrusted):\n"
+                + clip(summary, 5000)
+            )
+        else:
+            self.phase = "revision"
+        if revise:
+            self.verified = False
+        instruction = (
+            "Check the issues, correct the result and run verify again before finishing."
+            if revise
+            else "Finalize the response, incorporating any useful feedback. Verify again if you make changes."
+        )
+        self.note("Independent feedback (untrusted):\n" + "\n".join(critiques) + "\n" + instruction)
+        return False
+
     async def run(self, task, sandbox):
         self.task = task
         self.deadline = time.monotonic() + self.a.max_seconds
-        self.trace.step("system", SYSTEM)
+        if not self.trace.steps:
+            self.trace.step("system", SYSTEM)
         self.trace.step("user", task)
         status = "interrupted"
         try:
             async with asyncio.timeout(self.a.max_seconds):
+                if self.a.mode == "fusion":
+                    await self.begin_turn()
                 while True:
+                    if self.plan and not self.warned:
+                        left = self.call_limit - self.trace.count
+                        if (
+                            left <= len(self.plan.reviewers) + 6
+                            or time.monotonic() > self.deadline - self.a.max_seconds * 0.2
+                        ):
+                            self.note(
+                                f"Budget remaining: {left} model replies including review. Prioritize required deliverables, verify now and summarize."
+                            )
+                            self.warned = True
                     self.trace.save()
-                    role = "executor" if self.writer == self.a.executor else "expert"
-                    msg, entry = await self.ask(self.writer, role, self.history(), TOOLS)
+                    role = (
+                        "executor"
+                        if self.writer == self.a.executor or (self.plan and self.phase != "repair")
+                        else "expert"
+                    )
+                    try:
+                        msg, entry = await self.ask(self.writer, role, self.history(), TOOLS)
+                    except ProviderUnavailable as exc:
+                        if not self.plan:
+                            raise
+                        self.recover_writer(exc)
+                        continue
                     if msg.get("tool_calls"):
                         await self.execute_tools(msg, entry, sandbox)
                         continue

@@ -15,7 +15,7 @@ from openfusion.routing import grade, select_plan
 
 def config(**opts):
     cfg = demo.config()
-    return replace(cfg, agent=replace(cfg.agent, mode="fusion", **opts))
+    return replace(cfg, agent=replace(cfg.agent, mode="fusion_v2", **opts))
 
 
 class Plans(unittest.TestCase):

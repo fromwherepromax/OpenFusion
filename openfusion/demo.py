@@ -40,13 +40,19 @@ def tool(name, command):
     }
 
 
-def transport():
+def transport(*, scored=False):
     replies = iter(
         [
             tool("terminal", "printf hello > answer.txt"),
             tool("verify", "cat answer.txt"),
             {"content": "Wrote the greeting."},
-            {"content": '{"verdict":"revise","feedback":"The trailing newline is missing."}'},
+            {
+                "content": (
+                    '{"score":2,"feedback":"The trailing newline is missing."}'
+                    if scored
+                    else '{"verdict":"revise","feedback":"The trailing newline is missing."}'
+                )
+            },
             tool("terminal", "printf 'hello\\n' > answer.txt"),
             tool("verify", 'test "$(wc -l < answer.txt)" -eq 1 && grep -qx hello answer.txt'),
             {"content": "Verified the greeting and its trailing newline."},
@@ -86,13 +92,19 @@ def config():
 async def run():
     dest = Path("runs") / ("demo-" + uuid4().hex[:10])
     cfg = config()
+    cfg = replace(cfg, agent=replace(cfg.agent, mode="fusion", effort="max"))
     box = MemorySandbox()
-    async with httpx.AsyncClient(transport=transport(), trust_env=False) as http:
+    async with httpx.AsyncClient(transport=transport(scored=True), trust_env=False) as http:
         session = Session(cfg, Client(cfg, http), dest)
-        answer = await session.run("Write hello followed by a newline to answer.txt.", box)
+        answer = await session.run(
+            "Write hello followed by a newline to file answer.txt and verify.", box
+        )
     if box.value != "hello\n":
         raise RuntimeError("Demo verification failed")
     print("Offline demo | no external requests | simulated sandbox")
+    print(
+        f"Fusion {cfg.agent.effort} | {session.plan.pattern} | judge score {session.decision['score']}/5"
+    )
     for step in session.trace.steps:
         if step["source"] == "agent":
             label = step["extra"]["role"]
@@ -134,7 +146,7 @@ async def smoke(cfg):
     async with httpx.AsyncClient(trust_env=False) as http:
         session = Session(cfg, Client(cfg, http), dest)
         await session.run(
-            "Compute 6 times 7. This is a virtual sandbox with exactly two commands. "
+            "Analyze the constraints and calculate 6 times 7. This is a virtual sandbox with exactly two commands. "
             "Use terminal with command 'write INTEGER' replacing INTEGER by the answer. "
             "Then use verify with the literal command 'check' to test correctness. "
             "Do not use other commands. Finish with a short summary.",

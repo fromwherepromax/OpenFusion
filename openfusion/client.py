@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import time
 from dataclasses import dataclass
 
 import httpx
@@ -89,11 +90,58 @@ class Client:
     def __init__(self, config, http):
         self.config = config
         self.http = http
+        self.cooldown = {}
 
-    async def complete(self, alias, messages, tools=None):
+    async def health(self, aliases):
+        """One authenticated catalog query per endpoint/key, with no task data."""
+        unavailable = {
+            k: "recent provider failure"
+            for k in aliases
+            if self.cooldown.get(k, 0) > time.monotonic()
+        }
+        if not self.config.agent.probe_models:
+            return unavailable
+        groups = {}
+        for alias in aliases:
+            m = self.config.models[alias]
+            url = m.endpoint.removesuffix("/chat/completions") + "/models"
+            groups.setdefault((url, m.key), []).append(alias)
+
+        async def probe(url, key, names):
+            try:
+                async with asyncio.timeout(6):
+                    response = await self.http.get(
+                        url,
+                        headers={"Authorization": "Bearer " + key},
+                        timeout=5,
+                        follow_redirects=False,
+                    )
+                if response.status_code in (404, 405, 501):
+                    return
+                if not response.is_success:
+                    reason = f"catalog HTTP {response.status_code}"
+                else:
+                    available = {m["id"] for m in response.json()["data"]}
+                    for alias in names:
+                        if self.config.models[alias].model not in available:
+                            unavailable[alias] = "model absent from catalog"
+                    return
+            except (httpx.RequestError, TimeoutError):
+                reason = "catalog unavailable"
+            except (ValueError, TypeError, KeyError):
+                reason = "invalid catalog"
+            for alias in names:
+                unavailable[alias] = reason
+
+        await asyncio.gather(*(probe(url, key, names) for (url, key), names in groups.items()))
+        return unavailable
+
+    async def complete(self, alias, messages, tools=None, *, effort=None):
         model = self.config.models[alias]
         settings = self.config.agent
         body = dict(model.extra, model=model.model, messages=messages, stream=False)
+        if effort in model.effort_map:
+            body["reasoning_effort"] = model.effort_map[effort]
         if tools:
             body["tools"] = tools
         try:
@@ -123,6 +171,9 @@ class Client:
                         raise FusionError(f"{alias}: expected JSON. Check base_url.") from None
                     return parse_reply(model, data)
                 error = f"HTTP {response.status_code}"
+                if response.status_code in (401, 403, 404) and settings.mode == "fusion":
+                    self.cooldown[alias] = time.monotonic() + 60
+                    raise ProviderUnavailable(f"{alias}: {error}")
                 if response.status_code not in (408, 429, 500, 502, 503, 504):
                     raise FusionError(
                         f"{alias}: {error}. Check endpoint, permissions and request options."
@@ -131,5 +182,6 @@ class Client:
                 if retry.isdigit():
                     delay = min(int(retry), 60)
             if attempt == settings.retries:
+                self.cooldown[alias] = time.monotonic() + 60
                 raise ProviderUnavailable(f"{alias}: {error} after {attempt + 1} attempts")
             await asyncio.sleep(delay)

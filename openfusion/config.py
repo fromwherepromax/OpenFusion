@@ -22,6 +22,9 @@ class Model:
     extra: dict = field(default_factory=dict)
     prices: tuple | None = None
     family: str = ""
+    effort_map: dict = field(default_factory=dict)
+    capabilities: tuple[int, ...] = ()
+    cost_weight: int = 0
 
     @property
     def endpoint(self):
@@ -34,7 +37,10 @@ class Settings:
     executor: str = "main"
     reviewer: str = "main"
     expert: str = ""
-    mode: str = "auto"
+    mode: str = "fusion"
+    effort: str = "high"
+    probe_models: bool = False
+    extra_critics: tuple[str, ...] = ()
     review_after: int = 3
     critique_after: int = 8
     escalate_after: int = 3
@@ -83,6 +89,9 @@ def make_model(label, data, env):
         "extra",
         "prices",
         "family",
+        "effort_map",
+        "capabilities",
+        "cost_weight",
     }:
         raise FusionError(f"Unknown option in models.{label}. Put API keys in .env only.")
     if not all(
@@ -137,7 +146,35 @@ def make_model(label, data, env):
     family = data.get("family", "")
     if not isinstance(family, str):
         raise FusionError(f"{label}: family must be a string")
-    return Model(url, name, var, key, extra, tuple(prices) if prices else None, family.strip())
+    mapping = data.get("effort_map", {})
+    if (
+        not isinstance(mapping, dict)
+        or mapping.keys() - {"low", "medium", "high"}
+        or not all(isinstance(v, str) and v.strip() for v in mapping.values())
+    ):
+        raise FusionError(f"{label}: invalid effort_map")
+    caps = data.get("capabilities", [])
+    if (
+        not isinstance(caps, list)
+        or len(caps) not in (0, 4)
+        or any(type(v) is not int or not 1 <= v <= 5 for v in caps)
+    ):
+        raise FusionError(f"{label}: capabilities must contain four integers in 1..5")
+    weight = data.get("cost_weight", 0)
+    if type(weight) is not int or not 0 <= weight <= 10:
+        raise FusionError(f"{label}: invalid relative cost weight")
+    return Model(
+        url,
+        name,
+        var,
+        key,
+        extra,
+        tuple(prices) if prices else None,
+        family.strip(),
+        mapping,
+        tuple(caps),
+        weight,
+    )
 
 
 def load(path=None):
@@ -153,7 +190,15 @@ def load(path=None):
         raise FusionError("Expected [models.main] and [agent] in config.toml")
     models = {k: make_model(k, v, env) for k, v in raw["models"].items()}
     try:
-        a = Settings(**raw.get("agent", {}))
+        if not isinstance(raw.get("agent", {}), dict):
+            raise FusionError("Invalid [agent] section")
+        options = dict(raw.get("agent", {}))
+        more = options.pop("extra_critics", [])
+        if not isinstance(more, list) or any(
+            not isinstance(k, str) or k not in models for k in more
+        ):
+            raise FusionError("Invalid agent.extra_critics")
+        a = Settings(**options, extra_critics=tuple(more))
     except TypeError:
         raise FusionError("Invalid [agent] option") from None
     for f in fields(a):
@@ -165,16 +210,22 @@ def load(path=None):
         if f.type is str and type(v) is not str:
             raise FusionError(f"Expected string for agent.{f.name}")
     if (
-        a.mode not in {"single", "auto", "review", "cascade", "fusion"}
+        a.mode not in {"single", "auto", "review", "cascade", "fusion", "fusion_v2"}
         or a.history_chars < 4096
         or a.max_output_chars < 256
     ):
         raise FusionError("Check mode, history_chars (>=4096) and max_output_chars (>=256)")
     if a.mode == "cascade" and not a.expert:
         raise FusionError("cascade requires an expert")
-    if a.mode == "fusion" and a.critique_after < a.review_after:
+    if a.effort not in {"standard", "high", "max"} or type(a.probe_models) is not bool:
+        raise FusionError("Use standard, high or max and a boolean probe_models")
+    if a.mode == "fusion":
+        from .planner import policy
+
+        policy()
+    if a.mode == "fusion_v2" and a.critique_after < a.review_after:
         raise FusionError("critique_after must be at least review_after")
-    if a.mode != "single" and (not a.reviewer or a.max_reviews == 0):
+    if a.mode not in {"single", "fusion"} and (not a.reviewer or a.max_reviews == 0):
         raise FusionError("Enable a reviewer and max_reviews or choose single mode")
     if not a.executor or any(
         role not in models for role in (a.executor, a.reviewer, a.expert) if role

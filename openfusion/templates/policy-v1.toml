@@ -1,0 +1,23 @@
+# Local, versioned decision table. No task IDs or benchmark-specific overrides.
+version = 1
+dimensions = ["reasoning", "coding", "debugging", "tools"]
+# Each first-match rule gives minimum demand, pattern, writer, judge/critics and repair effort.
+[standard]
+cost_weight = 5
+rules = [
+  [0, "single", "low", "low", "medium"],
+]
+[high]
+cost_weight = 3
+rules = [
+  [7, "critique", "high", "medium", "high"],
+  [4, "cascade", "medium", "low", "high"],
+  [0, "single", "medium", "low", "high"],
+]
+[max]
+cost_weight = 1
+rules = [
+  [5, "critique", "high", "high", "high"],
+  [3, "cascade", "medium", "medium", "high"],
+  [0, "single", "medium", "medium", "high"],
+]
